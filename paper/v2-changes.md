@@ -90,20 +90,44 @@ abstract and the contributions list.
 confidence, ties broken by the lowest task id. The tie-break is now explicit in
 `Coordinator.resolution_target`, because confidences tie often and a run that
 picks a different claimant each time cannot be compared with another run. That
-is the baseline arm; make it a named policy with these arms:
+is the baseline arm.
+
+On a fixed corpus nobody can be asked again, so each rule is scored on the
+value it makes the system report rather than on who it would have re-queried.
+Say that plainly in 6.1: the corpus settles selection, and re-query cost and
+latency are measured in the live runs. Implemented in `eval/policies.py`:
 
 | Policy | Rule | Expected to win on |
 |---|---|---|
-| `lexicographic` | lowest task id | baseline, reproducible |
-| `lowest_confidence` | current behaviour | true disagreement |
-| `oldest_as_of` | the stalest source | **stale snapshot** |
-| `lowest_tier` | declared source precedence | scope and unit mismatch |
-| `least_evidence` | fewest supporting items | thin claims |
-| `learned_reliability` | per-agent accuracy over runs | long deployments |
-| `requery_all` | ask every claimant | small claimant counts |
+| `first_claim` | whatever answered first | baseline B0, no reconciliation |
+| `lexicographic` | lowest source id | arbitrary but deterministic floor |
+| `highest_tier` | declared source precedence | paraphrase, true disagreement |
+| `newest_as_of` | most recently observed source | **stale snapshot** |
+| `majority` | most claims agreeing | independent sources only |
+| `independent_majority` | majority over sources that observed directly | **H7** |
+| `llm_arbiter` | the model reads the claims and picks | scope and unit mismatch |
 
-**RQ3b**: which tie-breaking policy resolves most conflicts correctly per
-class, and at what cost? Report a policy-by-class matrix, not a single number.
+`lowest_confidence` is not an arm here. The corpus carries no agent confidence,
+because no agent produced these claims, so every claim is given the same
+confidence and the question is deferred to the live runs. Say so rather than
+reporting a confidence-weighted arm that is secretly a tie-break. For the same
+reason RQ4 cannot be answered from this corpus at all.
+
+**RQ3b**: which selection policy resolves most conflicts correctly per class,
+and at what cost? Report a policy-by-class matrix, not a single number. The
+matrix is the finding: no policy wins everywhere, and two classes are beyond
+all of the metadata-driven ones.
+
+### Source ids carry no information, by construction
+
+A reviewer will ask why the arbitrary baselines are not accidentally strong.
+In an early build they were: claims were emitted original-then-amended and
+named `original_filing` and `amended_filing`, so `first_claim` always lost and
+`lexicographic` always won, on alphabetical order alone. Both are now scrambled
+by independent hashes of the scenario id, and sources are numbered
+`source_1 ... source_n` with the description moved to a `role` field no policy
+reads. State this in 6.2; it is the difference between a baseline and an
+artifact.
 
 ## 6. Resolved: one supersede rule, and what `valid_to` means
 
@@ -129,7 +153,7 @@ reads the replacement's `valid_from` rather than the superseded row's
 `valid_to`. Say in 3.6 that the two windows are distinct; it is the difference
 between "what did we think then" and "what was true then".
 
-## 7. Dataset: name it, and say what it cannot supply
+## 7. Dataset: what it supplies, and what it does not
 
 **Section 6.2.** Replace "at least one domain built from public tabular and
 document corpora" with the actual source:
@@ -141,29 +165,55 @@ document corpora" with the actual source:
 > A United States government work. Each archive contains `sub.txt` (one row per
 > filing) and `num.txt` (one row per reported figure).
 
-The reason to use it is that **the disagreements are not authored**. When a
-filer submits a 10-K and later a 10-K/A correcting it, the SEC publishes both,
-flags the superseded filing with `prevrpt`, and the amended figure is the
-ground truth. Conflict classes derive mechanically:
+The reason to use it is that **the disagreements are not authored**. Nobody
+wrote them to make a point; they are a side effect of how filers report.
 
-| Class | Derived from | Status |
-|---|---|---|
-| True disagreement | restated value between the pair | natural |
-| Stale snapshot | the superseded filing still in circulation | natural |
-| Scope mismatch | `qtrs` differs for the same concept and date | natural |
-| Unit mismatch | `uom` differs for the same concept and date | natural |
-| Paraphrased metric | the amendment uses a synonymous XBRL tag | natural |
-| No-conflict control | a figure unchanged across the pair | natural |
-| **Formatting-only** | **not available** | **must be synthesised** |
+A scenario is **one question, and two or more reported figures that each claim
+to answer it**. That is a wider definition than "a filing and its amendment",
+and it has to be, because the narrow one yields a single conflict class. An
+earlier build defined scenarios as restatement pairs only and produced
+`true_disagreement` and controls and nothing else: `stale_snapshot` had no code
+path at all, and scope, unit and paraphrase differences were empty because
+filers do not change scope, unit or tag between a filing and its amendment.
+The wider definition also matches the problem the system faces, which is
+several agents reading one corpus and returning different numbers.
 
-Formatting-only differences cannot come from this source, because the archive
-stores parsed numerics rather than rendered text. Say so, and report those
-scenarios as synthetic.
+Six generators, implemented in `eval/datasets/sec.py`:
+
+| Generator | Structure it exploits | Classes produced | Status |
+|---|---|---|---|
+| `restatement` | an original filing against its amendment | true disagreement, control | natural |
+| `stale` | a figure a later filing has moved on from | stale snapshot | natural |
+| `scope` | `qtrs` 1 against `qtrs` 4 inside one filing | scope mismatch | natural |
+| `paraphrase` | two XBRL tags for one concept inside one filing | paraphrased metric | natural |
+| `dependent` | a figure echoed twice in one filing, against a filing that disagrees | true disagreement, dependent sources | natural |
+| `synthetic` | a control restated in thousands, or rendered differently | unit mismatch, formatting-only | **synthetic** |
+
+Unit and formatting differences are the two the archive cannot supply, because
+it stores parsed numerics rather than rendered text and filers do not restate a
+figure in different units. Both are derived from control scenarios, carry
+`synthetic: true`, and must be reported in their own rows in every table.
+
+`stale` needs two consecutive quarters read together, since the filing that
+supersedes a figure usually lands in a later archive than the figure does.
+Report which quarters were used.
+
+`dependent` is the generator the novelty rests on. Two tags in one filing are
+one observation reported twice, so their agreement is not corroboration, and a
+policy that counts agreement is wrong on exactly these cases. Report the
+dependent and independent columns side by side: where every source is
+independent the two majority policies are the same rule and must score the
+same, which is the control that makes the difference readable.
 
 Consider the **Federal Audit Clearinghouse** (`https://fac.gov/data`, public
 domain, Form SF-SAC plus the audit report PDF) as the document-side domain if a
 second non-authored corpus is needed. A 2024 GAO report on FAC data quality is
 worth citing as independent evidence that this domain needs reconciliation.
+
+Report the sample and the population separately. The builder samples
+round-robin across conflict classes so the rare ones are not drowned by
+restatements, which means the class mix in the evaluation is not the natural
+one; `ScenarioSet.population` carries the natural counts so both can be stated.
 
 Code: `eval/datasets/sec.py`, `eval/schema.py`, `scripts/fetch_sec_data.py`.
 
@@ -181,13 +231,29 @@ Code: `eval/datasets/sec.py`, `eval/schema.py`, `scripts/fetch_sec_data.py`.
 | A6 | human gate | promote on confidence alone | RQ6 |
 | A7 | confidence bar | promote on approval alone | RQ6 |
 | A8 | supersede | overwrite instead | RQ6 |
-| A9 | re-query target | the seven policies above | **RQ3b** |
-| A10 | claim matcher | literal, normalised, embedding, LLM-judge | RQ2 |
+| A9 | selection policy | the seven policies above | **RQ3b** |
+| A10 | claim matcher | literal, normalised, LLM-judge | RQ2 |
 | A11 | confidence estimator | verbalised, consistency, hybrid | RQ4 |
-| A12 | source independence | treat dependent sources as independent | **H7** |
+| A12 | source independence | `majority` against `independent_majority` | **H7** |
 
 A6 and A7 together separate the two gates; reporting only their combination
 hides which one does the work.
+
+**What runs today, and what does not.** A9, A10 (literal, normalised and
+LLM-judge arms), A12 and baseline B0 run from the corpus alone, driven from
+outside the engine: an arm is off because the harness does not call that part,
+not because a flag was added to `Coordinator`. Detection on the normalised arm
+is cross-checked against `Coordinator.detect_conflicts` every run and the
+agreement rate is printed, so the reported numbers can be shown to describe
+the shipped engine rather than a reimplementation of it.
+
+A1 to A8 need configuration switches on `Coordinator` that do not exist, and
+the embedding arm of A10 needs an index. Say in 6.3 which ablations are
+reported and which are deferred, rather than listing twelve and reporting
+four.
+
+Code: `eval/harness.py`, `eval/policies.py`, `eval/metrics.py`,
+`scripts/run_eval.py`.
 
 ## 9. Naming
 
@@ -231,7 +297,16 @@ backend.
 
 ## Still open
 
-- **Formatting-only scenarios** must be synthesised; decide how many and label
-  them separately in every table.
+- **Natural yield per class.** The generators are verified on a fixture that
+  exercises all seven. What a real quarter produces, especially for `stale` and
+  `dependent`, is not yet known; if either comes back thin, that class is a
+  footnote rather than a column.
+- **Configuration switches on `Coordinator`**, which gate A1 to A8 and every
+  live-run research question. This is a change to the engine and has not been
+  made.
+- **Scope and unit mismatch have no metadata-driven solution.** No policy that
+  reads only source tier, recency or agreement can resolve them, because the
+  information needed is in the claim's period and unit. Either report that as
+  a ceiling result, or add a policy that reads the goal.
 - **Whether FAC is in scope** for v2 or deferred.
 - **Human study size** for the review-burden measurement in RQ6.
